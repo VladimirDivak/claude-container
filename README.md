@@ -21,11 +21,13 @@ Later runs use the existing `.env` and start the same stack. The bootstrap uses 
 At the image source prompt, choose `build` to use the local Dockerfiles or `pull` to use published images. For `pull`, provide both image references. The gateway image also runs the TCP uplink. The bootstrap downloads missing images and starts the stack without a local build. For private GHCR packages, sign in first with `docker login ghcr.io`. To switch an existing setup to registry images, set both references in `.env` and run the bootstrap again.
 
 ```dotenv
-CLAUDE_WORKER_IMAGE=ghcr.io/owner/claude-worker:1.0.0
-XRAY_GATEWAY_IMAGE=ghcr.io/owner/xray-gateway:1.0.0
+CLAUDE_WORKER_IMAGE=ghcr.io/vladimirdivak/claude-container/claude-worker:v0.1.0
+XRAY_GATEWAY_IMAGE=ghcr.io/vladimirdivak/claude-container/xray-gateway:v0.1.0
 ```
 
-Use your published tags or digests in place of the examples. A prebuilt worker uses the user and group IDs baked into its image.
+The project packages are private. The [image publishing workflow](.github/workflows/publish-images.yml) builds and verifies both `linux/amd64` images when a `vX.Y.Z` Git tag is pushed. A prebuilt worker uses the user and group IDs baked into its image.
+
+The gateway includes the [license](https://github.com/XTLS/Xray-core/blob/v26.11.9/LICENSE) and a reference to the [corresponding Xray-core source](https://github.com/XTLS/Xray-core/tree/v26.11.9) under `/usr/share/doc/xray-core/`.
 
 ## Open, sign in, and stop
 

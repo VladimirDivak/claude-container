@@ -1,0 +1,62 @@
+name: Publish container images
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test workspace setup and Xray configuration
+        run: python3 -B -m unittest discover -s tests
+
+      - name: Set image names
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf '%s\n' 'Use a version tag in the form vX.Y.Z.' >&2
+            exit 1
+          fi
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf 'WORKER_IMAGE=%s/claude-worker:%s\n' "$repository" "$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          printf 'GATEWAY_IMAGE=%s/xray-gateway:%s\n' "$repository" "$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+
+      - name: Build and verify images
+        run: |
+          labels=(
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            --label "org.opencontainers.image.revision=$GITHUB_SHA"
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME"
+          )
+          docker buildx build --platform linux/amd64 --load "${labels[@]}" \
+            --tag "$WORKER_IMAGE" --build-context region-scripts=./scripts ./images/worker
+          docker buildx build --platform linux/amd64 --load "${labels[@]}" \
+            --tag "$GATEWAY_IMAGE" ./images/gateway
+          docker run --rm --network none --entrypoint claude "$WORKER_IMAGE" --version
+          docker run --rm --network none --entrypoint sh "$GATEWAY_IMAGE" -ec \
+            'xray version; test -s /usr/share/doc/xray-core/LICENSE; test -s /usr/share/doc/xray-core/SOURCE'
+
+      - name: Publish and verify registry tags
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for image in "$WORKER_IMAGE" "$GATEWAY_IMAGE"; do
+            docker push "$image"
+            docker buildx imagetools inspect "$image"
+            printf -- '- `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+          done

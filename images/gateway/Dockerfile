@@ -18,7 +18,9 @@ RUN set -eu; \
         --connect-timeout 15 --max-time 180 \
         --output "$asset" "https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION/$asset"; \
     printf '%s  %s\n' "$checksum" "$asset" | sha256sum --check --strict; \
-    unzip -q "$asset" xray geoip.dat geosite.dat; \
+    unzip -q "$asset" xray geoip.dat geosite.dat LICENSE; \
+    printf 'Xray-core source for v%s is available at https://github.com/XTLS/Xray-core/tree/v%s\n' \
+        "$XRAY_VERSION" "$XRAY_VERSION" > SOURCE; \
     chmod 0755 xray
 
 FROM ${DEBIAN_IMAGE}
@@ -31,6 +33,7 @@ RUN apt-get update \
 
 COPY --from=xray-release /tmp/xray-release/xray /usr/local/bin/xray
 COPY --from=xray-release /tmp/xray-release/geoip.dat /tmp/xray-release/geosite.dat /usr/local/share/xray/
+COPY --from=xray-release /tmp/xray-release/LICENSE /tmp/xray-release/SOURCE /usr/share/doc/xray-core/
 COPY --chmod=0755 entrypoint /usr/local/bin/xray-gateway
 COPY render-config.py /usr/local/lib/agent-workspace/render-config.py
 
