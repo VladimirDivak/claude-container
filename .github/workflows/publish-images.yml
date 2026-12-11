@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Existing Git tag in the form vX.Y.Z
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,29 +24,33 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Set image names
+        env:
+          RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf '%s\n' 'Use a version tag in the form vX.Y.Z.' >&2
+            exit 1
+          fi
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf 'RELEASE_TAG=%s\n' "$RELEASE_TAG" >> "$GITHUB_ENV"
+          printf 'WORKER_IMAGE=%s/claude-worker:%s\n' "$repository" "$RELEASE_TAG" >> "$GITHUB_ENV"
+          printf 'GATEWAY_IMAGE=%s/xray-gateway:%s\n' "$repository" "$RELEASE_TAG" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
 
       - name: Test workspace setup and Xray configuration
         run: python3 -B -m unittest discover -s tests
 
-      - name: Set image names
-        run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            printf '%s\n' 'Use a version tag in the form vX.Y.Z.' >&2
-            exit 1
-          fi
-          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
-          printf 'WORKER_IMAGE=%s/claude-worker:%s\n' "$repository" "$GITHUB_REF_NAME" >> "$GITHUB_ENV"
-          printf 'GATEWAY_IMAGE=%s/xray-gateway:%s\n' "$repository" "$GITHUB_REF_NAME" >> "$GITHUB_ENV"
-
       - name: Build and verify images
         run: |
           labels=(
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-            --label "org.opencontainers.image.revision=$GITHUB_SHA"
-            --label "org.opencontainers.image.version=$GITHUB_REF_NAME"
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)"
+            --label "org.opencontainers.image.version=$RELEASE_TAG"
           )
           docker buildx build --platform linux/amd64 --load "${labels[@]}" \
             --tag "$WORKER_IMAGE" --build-context region-scripts=./scripts ./images/worker
