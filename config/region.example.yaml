@@ -1,0 +1,7 @@
+services:
+  claude-worker:
+    environment:
+      REGION_MODE: manual
+      REGION_TZ: Europe/London
+      REGION_LC_TIME: en_GB.UTF-8
+      REGION_LC_MONETARY: en_GB.UTF-8

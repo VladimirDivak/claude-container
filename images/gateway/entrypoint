@@ -1,0 +1,118 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+health_url=${XRAY_HEALTH_URL:-https://example.com/}
+policy_state=/run/xray/egress-policy
+interface_address() {
+    ip -4 -o addr show dev "$1" scope global | awk '{sub(/\/.*/, "", $4); print $4; exit}'
+}
+
+policy_failure() {
+    # This identity can signal Xray after exec, while the startup shell is root-owned.
+    setpriv --reuid=xray --regid=xray --clear-groups --bounding-set=-all \
+        --inh-caps=-all --ambient-caps=-all --no-new-privs \
+        sh -c 'kill -TERM 1' 2>/dev/null || true
+    fail "$1"
+}
+
+if [ "${1:-}" = healthcheck ]; then
+    actual_policy=$(nft -s list table inet xray_egress 2>/dev/null) || policy_failure 'Xray firewall policy is unavailable.'
+    expected_policy=$(cat "$policy_state" 2>/dev/null) || policy_failure 'Xray firewall policy is unavailable.'
+    [ "$actual_policy" = "$expected_policy" ] || policy_failure 'Xray firewall policy differs from the startup rules.'
+    worker_ip=$(interface_address worker0)
+    [ -n "$worker_ip" ] || policy_failure 'The Xray worker-facing network is unavailable.'
+    curl --disable --fail --silent --show-error --proto '=https' --noproxy '' \
+        --proxy "http://$worker_ip:1080" --connect-timeout 3 --max-time 6 \
+        --output /dev/null "$health_url" 2>/dev/null || fail 'HTTPS probe through Xray failed.'
+    exit 0
+fi
+
+relay_ip=${XRAY_RELAY_IP:-}
+relay_port=${XRAY_RELAY_PORT:-443}
+if ! printf '%s\n' "$relay_ip" | awk -F. '
+    NR != 1 || NF != 4 { exit 1 }
+    { for (i = 1; i <= 4; i++) if ($i !~ /^(0|[1-9][0-9]?[0-9]?)$/ || $i > 255) exit 1 }
+    $1 == 0 || $1 == 10 || $1 == 127 || $1 >= 224 { exit 1 }
+    $1 == 100 && $2 >= 64 && $2 <= 127 { exit 1 }
+    $1 == 169 && $2 == 254 { exit 1 }
+    $1 == 172 && $2 >= 16 && $2 <= 31 { exit 1 }
+    $1 == 192 && ($2 == 168 || ($2 == 0 && ($3 == 0 || $3 == 2))) { exit 1 }
+    $1 == 198 && ($2 == 18 || $2 == 19 || ($2 == 51 && $3 == 100)) { exit 1 }
+    $1 == 203 && $2 == 0 && $3 == 113 { exit 1 }
+'; then
+    fail 'XRAY_RELAY_IP must be a public IPv4 address.'
+fi
+case "$relay_port" in
+    ''|0*|*[!0-9]*|??????*) fail 'XRAY_RELAY_PORT must be a TCP port from 1 to 65535.' ;;
+esac
+[ "$relay_port" -le 65535 ] || fail 'XRAY_RELAY_PORT must be a TCP port from 1 to 65535.'
+
+if [ "${1:-}" = uplink ]; then
+    listener_ip=$(interface_address relay0)
+    [ -n "$listener_ip" ] || fail 'The uplink relay network is unavailable.'
+    exec socat "TCP4-LISTEN:15443,bind=$listener_ip,reuseaddr,fork" \
+        "TCP4:$relay_ip:$relay_port,connect-timeout=5"
+fi
+
+case "$health_url" in
+    https://?*) ;;
+    *) fail 'XRAY_HEALTH_URL must use HTTPS.' ;;
+esac
+
+worker_ip=$(interface_address worker0)
+[ -n "$worker_ip" ] || fail 'The Xray worker-facing network is unavailable.'
+relay_source_ip=$(interface_address relay0)
+uplink_ip=$(getent ahostsv4 xray-uplink | awk 'NR == 1 {print $1}')
+[ -n "$relay_source_ip" ] && [ -n "$uplink_ip" ] || fail 'The isolated Xray uplink relay is unavailable.'
+default_route=$(ip -4 route show default)
+[ -z "$default_route" ] || fail 'Xray must have no IPv4 default route.'
+
+policy_error='Could not install the Xray firewall policy. Check the runtime NET_ADMIN support.'
+# The lookup before the output NAT hook needs a route for the one approved address.
+ip -4 route replace "$relay_ip/32" dev relay0 src "$relay_source_ip" || fail "$policy_error"
+
+# Only worker-side clients can open the proxy. The gateway never routes packets.
+nft -f - <<EOF || fail "$policy_error"
+destroy table inet xray_egress
+table inet xray_egress {
+    chain approved_relay {
+        type nat hook output priority dstnat; policy accept;
+        ip daddr $relay_ip tcp dport $relay_port dnat ip to $uplink_ip:15443
+    }
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        iifname "lo" ip saddr $worker_ip ip daddr $worker_ip tcp dport 1080 accept
+        iifname "worker0" meta nfproto ipv4 tcp dport 1080 accept
+    }
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+    chain output {
+        type filter hook output priority filter; policy drop;
+        ct state established,related accept
+        oifname "lo" meta skuid 0 ip daddr $worker_ip tcp dport 1080 accept
+        oifname "relay0" ip daddr $uplink_ip tcp dport 15443 ct status dnat accept
+    }
+}
+EOF
+nft -s list table inet xray_egress > "$policy_state" || fail 'Could not verify the Xray firewall policy.'
+
+source_config=/run/secrets/xray-config.json
+runtime_config=/run/xray/config.json
+[ -s "$source_config" ] || fail 'Missing or empty Xray configuration. Set XRAY_CONFIG to a readable JSON file.'
+python3 /usr/local/lib/agent-workspace/render-config.py "$source_config" "$runtime_config" "$relay_ip" "$relay_port" || exit 1
+chmod 0400 "$runtime_config" && chown xray:xray "$runtime_config" ||
+    fail 'Could not prepare the Xray configuration.'
+
+set -- setpriv --reuid=xray --regid=xray --clear-groups --bounding-set=-all \
+    --inh-caps=-all --ambient-caps=-all --no-new-privs \
+    xray run -config "$runtime_config"
+"$@" -test >/dev/null 2>&1 || fail 'Invalid Xray configuration. Validate the JSON with the pinned Xray release.'
+printf '%s\n' 'Xray configuration and firewall policy are ready. Checking HTTPS connectivity.'
+exec "$@" >/dev/null 2>&1

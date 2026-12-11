@@ -1,0 +1,7 @@
+services:
+  claude-worker:
+    build: !reset null
+  xray-gateway:
+    build: !reset null
+  xray-uplink:
+    build: !reset null

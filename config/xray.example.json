@@ -1,0 +1,20 @@
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    { "listen": "0.0.0.0", "port": 1080, "protocol": "http", "tag": "worker" }
+  ],
+  "outbounds": [
+    { "protocol": "blackhole", "tag": "blocked" },
+    {
+      "protocol": "http",
+      "tag": "approved-relay",
+      "settings": { "address": "203.0.113.10", "port": 443 },
+      "streamSettings": { "security": "tls", "tlsSettings": { "serverName": "relay.example.com", "fingerprint": "unsafe" } }
+    }
+  ],
+  "routing": {
+    "rules": [
+      { "type": "field", "inboundTag": ["worker"], "outboundTag": "approved-relay" }
+    ]
+  }
+}

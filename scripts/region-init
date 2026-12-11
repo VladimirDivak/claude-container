@@ -1,0 +1,137 @@
+#!/bin/sh
+set -eu
+
+state=/var/lib/claude-region
+profile=$state/profile.json
+default_timezone=Etc/UTC
+default_locale=en_US.UTF-8
+
+warn() { printf '%s\n' "$1" >&2; }
+fail() { warn "$1"; exit 1; }
+
+valid_timezone() {
+    case "$1" in
+        ''|/*|*..*|*[!A-Za-z0-9_+./-]*|posix/*|right/*|localtime|posixrules) return 1 ;;
+    esac
+    zone_file=/usr/share/zoneinfo/$1
+    [ -f "$zone_file" ] && [ "$(head -c 4 "$zone_file")" = TZif ]
+}
+
+valid_locale() {
+    case "$1" in ''|*[!A-Za-z0-9_@.-]*) return 1 ;; esac
+    locale_base=${1%%@*}
+    locale_modifier=${1#"$locale_base"}
+    case "$locale_base" in
+        *.[Uu][Tt][Ff]-8|*.[Uu][Tt][Ff]8) locale_name=${locale_base%.*}.utf8$locale_modifier ;;
+        *) locale_name=$1 ;;
+    esac
+    LC_ALL=C locale -a | grep -Fxq -- "$locale_name"
+}
+
+load_profile() {
+    [ -f "$profile" ] && [ ! -L "$profile" ] && [ "$(stat -c %s "$profile")" -le 16384 ] || return 1
+    region_values=$(jq -ers '
+        select(length == 1) | .[0]
+        | select(type == "object" and keys == ["geoip","lc_monetary","lc_time","mode","timezone","version"])
+        | select(.version == 1 and (.mode | IN("auto","manual","host")))
+        | select(.geoip | type == "object" and keys == ["country","status","timezone"]
+            and (.status | IN("disabled","offline","unavailable","ok","not-requested"))
+            and (.country | type == "string" and test("\\A([A-Z]{2})?\\z")))
+        | [.timezone,.lc_time,.lc_monetary,.geoip.timezone]
+        | select(.[0] != "" and .[1] != "" and .[2] != "")
+        | select(all(.[]; type == "string" and test("\\A[A-Za-z0-9_+./@-]*\\z")))
+        | join(" ")
+    ' "$profile" 2>/dev/null) || return 1
+    IFS=' ' read -r timezone lc_time lc_monetary observed_timezone <<EOF
+$region_values
+EOF
+    valid_timezone "$timezone" && valid_locale "$lc_time" && valid_locale "$lc_monetary" &&
+        { [ -z "$observed_timezone" ] || valid_timezone "$observed_timezone"; }
+}
+
+observe_egress() {
+    geo_status=not-requested
+    geo_country=''
+    observed_timezone=''
+    [ "$mode" = auto ] || return 0
+    geo_url=${REGION_GEOIP_URL:-}
+    if [ -z "$geo_url" ]; then geo_status=disabled; return 0; fi
+    if [ "${REGION_NETWORK:-offline}" != proxy ]; then geo_status=offline; return 0; fi
+    geo_status=unavailable
+    case "$geo_url" in https://?*) ;; *) return 0 ;; esac
+    response=$(curl --disable --globoff --fail --silent --proto '=https' --connect-timeout 2 --max-time 3 \
+        --max-filesize 16384 -- "$geo_url" 2>/dev/null) || return 0
+    geo_country=$(printf '%s' "$response" | jq -rs '
+        select(length == 1) | .[0].country_code | strings | select(test("\\A[A-Z]{2}\\z"))' 2>/dev/null) || geo_country=''
+    observed_timezone=$(printf '%s' "$response" | jq -rs '
+        select(length == 1) | .[0].timezone | strings | select(test("\\A[A-Za-z0-9_+./-]+\\z"))' 2>/dev/null) || observed_timezone=''
+    if ! valid_timezone "$observed_timezone"; then observed_timezone=''; fi
+    if [ -n "$geo_country$observed_timezone" ]; then geo_status=ok; fi
+}
+
+write_profile() {
+    mode=${REGION_MODE:-host}
+    case "$mode" in
+        auto|manual|host) ;;
+        *) warn 'Invalid REGION_MODE. Using host mode.'; mode=host ;;
+    esac
+    timezone=${REGION_TZ:-}
+    if [ "$mode" != manual ] && [ -z "$timezone" ]; then timezone=${REGION_HOST_TZ:-}; fi
+    lc_time=${REGION_LC_TIME:-$default_locale}
+    lc_monetary=${REGION_LC_MONETARY:-$default_locale}
+    if ! valid_timezone "$timezone"; then
+        if [ -n "$timezone" ]; then warn 'Invalid region time zone. Using UTC.'; fi
+        timezone=$default_timezone
+    fi
+    if ! valid_locale "$lc_time"; then warn 'Invalid REGION_LC_TIME. Using en_US.UTF-8.'; lc_time=$default_locale; fi
+    if ! valid_locale "$lc_monetary"; then warn 'Invalid REGION_LC_MONETARY. Using en_US.UTF-8.'; lc_monetary=$default_locale; fi
+    observe_egress
+
+    temporary_profile=$(mktemp "$state/.profile.XXXXXX")
+    trap 'rm -f -- "$temporary_profile"' 0
+    trap 'exit 1' HUP INT TERM
+    jq -n --arg mode "$mode" --arg timezone "$timezone" --arg lc_time "$lc_time" \
+        --arg lc_monetary "$lc_monetary" --arg status "$geo_status" --arg country "$geo_country" \
+        --arg observed_timezone "$observed_timezone" \
+        '{version:1, $mode, $timezone, $lc_time, $lc_monetary,
+          geoip:{ $status, $country, timezone:$observed_timezone }}' > "$temporary_profile"
+    mv -fT -- "$temporary_profile" "$profile"
+    trap - 0 HUP INT TERM
+}
+
+operation=${1:-}
+case "$operation" in
+    run)
+        shift
+        [ "$#" -gt 0 ] || fail 'Usage: region-init run COMMAND [ARG ...]'
+        case "$1" in region-init|/usr/local/bin/region-init) exec "$@" ;; esac
+        ;;
+    status|refresh) [ "$#" -eq 1 ] || fail 'Usage: region-init {status|refresh}' ;;
+    *) fail 'Usage: region-init {status|refresh|run COMMAND [ARG ...]}' ;;
+esac
+
+worker_umask=$(umask)
+umask 077
+exec 9>>"$state/.lock"
+flock -x -w 8 9 || fail 'Could not lock the regional profile.'
+case "$operation" in
+    refresh) write_profile ;;
+    status) load_profile || fail 'No valid regional profile. Start the worker or use region-init refresh.' ;;
+    run)
+        if ! load_profile; then
+            if [ -e "$profile" ]; then warn 'Invalid regional profile. Rebuilding it from the configured defaults.'; fi
+            write_profile
+        fi
+        ;;
+esac
+
+if [ "$operation" != run ]; then
+    jq -c . "$profile"
+    exit 0
+fi
+exec 9>&-
+umask "$worker_umask"
+unset LC_ALL
+export TZ="$timezone" LC_TIME="$lc_time" LC_MONETARY="$lc_monetary"
+export LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_MESSAGES=en_US.UTF-8 LC_NUMERIC=en_US.UTF-8 LC_COLLATE=C
+exec "$@"

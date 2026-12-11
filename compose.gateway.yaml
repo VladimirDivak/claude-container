@@ -1,0 +1,112 @@
+services:
+  claude-worker:
+    network_mode: !reset null
+    networks:
+      - worker-net
+    dns:
+      - 127.0.0.1
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: '1'
+    environment:
+      REGION_NETWORK: proxy
+      http_proxy: http://xray-gateway:1080
+      https_proxy: http://xray-gateway:1080
+      no_proxy: localhost,127.0.0.1,::1
+    depends_on:
+      xray-gateway:
+        condition: service_healthy
+    stdin_open: true
+    tty: true
+
+  xray-gateway:
+    image: ${XRAY_GATEWAY_IMAGE:-}
+    build:
+      context: ./images/gateway
+    networks:
+      worker-net:
+        interface_name: worker0
+      relay-net:
+        interface_name: relay0
+    dns:
+      - 127.0.0.1
+    depends_on:
+      xray-uplink:
+        condition: service_started
+        restart: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+      - NET_ADMIN
+      - SETGID
+      - SETPCAP
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run/xray:mode=0755,noexec,nosuid,nodev
+    sysctls:
+      net.ipv4.ip_forward: '0'
+      net.ipv6.conf.all.disable_ipv6: '1'
+    environment:
+      XRAY_RELAY_IP: ${XRAY_RELAY_IP:?Set XRAY_RELAY_IP to the approved relay IPv4 address}
+      XRAY_RELAY_PORT: ${XRAY_RELAY_PORT:-443}
+      XRAY_HEALTH_URL: ${XRAY_HEALTH_URL:-https://example.com/}
+    secrets:
+      - source: xray-config
+        target: xray-config.json
+    healthcheck:
+      test: [CMD, /usr/local/bin/xray-gateway, healthcheck]
+      interval: 3s
+      timeout: 8s
+      retries: 5
+      start_period: 3s
+
+  xray-uplink:
+    image: ${XRAY_GATEWAY_IMAGE:-}
+    build:
+      context: ./images/gateway
+    command: [uplink]
+    user: xray:xray
+    networks:
+      relay-net:
+        interface_name: relay0
+      uplink:
+        interface_name: uplink0
+        gw_priority: 1
+    dns:
+      - 127.0.0.1
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    sysctls:
+      net.ipv4.ip_forward: '0'
+      net.ipv6.conf.all.disable_ipv6: '1'
+    environment:
+      XRAY_RELAY_IP: ${XRAY_RELAY_IP:?Set XRAY_RELAY_IP to the approved relay IPv4 address}
+      XRAY_RELAY_PORT: ${XRAY_RELAY_PORT:-443}
+
+networks:
+  worker-net:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  relay-net:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  uplink:
+    driver: bridge
+    enable_ipv6: false
+
+secrets:
+  xray-config:
+    file: ${XRAY_CONFIG:?Set XRAY_CONFIG to the path of your private Xray JSON file}

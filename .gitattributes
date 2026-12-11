@@ -1,0 +1,3 @@
+images/gateway/entrypoint text eol=lf
+scripts/bootstrap text eol=lf
+scripts/region-init text eol=lf

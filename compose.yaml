@@ -1,0 +1,39 @@
+services:
+  claude-worker:
+    image: ${CLAUDE_WORKER_IMAGE:-}
+    build:
+      context: ./images/worker
+      additional_contexts:
+        region-scripts: ./scripts
+      args:
+        DEVELOPER_UID: ${DEVELOPER_UID:-1000}
+        DEVELOPER_GID: ${DEVELOPER_GID:-1000}
+        REGION_LOCALES: ${REGION_LOCALES:-}
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      REGION_MODE: ${REGION_MODE:-host}
+      REGION_TZ: ${REGION_TZ:-}
+      REGION_HOST_TZ: ${REGION_HOST_TZ:-}
+      REGION_LC_TIME: ${REGION_LC_TIME:-}
+      REGION_LC_MONETARY: ${REGION_LC_MONETARY:-}
+      REGION_GEOIP_URL: ${REGION_GEOIP_URL:-}
+    volumes:
+      - type: bind
+        source: ${WORKSPACE_DIR:?Set WORKSPACE_DIR to the host project directory}
+        target: /workspace
+        bind:
+          create_host_path: false
+      - type: volume
+        source: claude-config
+        target: /home/developer/.claude
+      - type: volume
+        source: region-state
+        target: /var/lib/claude-region
+
+volumes:
+  claude-config:
+  region-state:
